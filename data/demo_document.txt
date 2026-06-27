@@ -1,0 +1,1 @@
+Este es el contenido de un documento de demostración. Simula el resultado de un escaneo OCR y se utiliza para mostrar las características de EvaluaLite sin necesidad de procesar un documento real.
