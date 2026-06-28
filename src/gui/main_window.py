@@ -1,6 +1,6 @@
 import ttkbootstrap as ttk
 from ttkbootstrap.constants import *
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, scrolledtext
 from pathlib import Path
 
 from src.gui.settings_panel import SettingsPanel
@@ -9,6 +9,10 @@ from src.gui.document_viewer import DocumentViewer
 from src.gui.ocr_window import OCRScannerWindow
 from src.services.file_service import FileManager
 from src.generators.pdf_generator import PDFGenerator
+from src.database.db_manager import DBManager
+from src.database.models import Evaluacion
+from src.utils.validator import Decreto170Validator
+from src.services import fudei_copilot
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -27,11 +31,18 @@ class MainWindow(ttk.Frame):
         self.pack(fill=BOTH, expand=True)
 
         # Initialize services & managers
-        self.file_manager = FileManager(self)
+        self.db_manager = DBManager()
+        self.file_manager = FileManager(self, db_manager=self.db_manager)
+        self.validador = Decreto170Validator()
         self.ollama_manager = ollama_manager
         self.current_file = None
         self.current_guideline = None
         self.selected_model = None
+        
+        # Contexto de la última evaluación guardada, usado por el Modo Copiloto FUDEI.
+        self.ultimo_estudiante = None
+        self.ultimo_profesional = None
+        self.ultima_evaluacion = None
 
         # Build UI
         self.create_menu()
@@ -150,6 +161,7 @@ class MainWindow(ttk.Frame):
         ttk.Separator(toolbar, orient=VERTICAL).pack(side=LEFT, fill=Y, padx=10)
         ttk.Button(toolbar, text="✨ Generar Borrador", command=self.generate_draft, bootstyle=INFO, width=15).pack(side=LEFT, padx=2)
         ttk.Button(toolbar, text="🔍 Validar", command=self.validate_document, bootstyle=WARNING, width=12).pack(side=LEFT, padx=2)
+        ttk.Button(toolbar, text="📋 Copiloto FUDEI", command=self.open_fudei_copilot, bootstyle=SECONDARY, width=15).pack(side=LEFT, padx=2)
         ttk.Separator(toolbar, orient=VERTICAL).pack(side=LEFT, fill=Y, padx=10)
 
         ttk.Label(toolbar, text="📋 Pauta:").pack(side=LEFT, padx=(0, 5))
@@ -212,8 +224,20 @@ class MainWindow(ttk.Frame):
             messagebox.showerror("Error", f"No se pudo abrir el Escáner OCR:\n{str(e)}")
 
     def save_report(self):
-        # Implementation for saving report
-        pass
+        """
+        Delega el guardado real en FileManager, que persiste el informe en
+        SQLite, ejecuta la validación Decreto 170 y ofrece exportar a PDF.
+
+        Antes, este método era un `pass` vacío: el botón "💾 Guardar" no
+        hacía nada, aunque FileManager.save_report() ya tenía una
+        implementación funcional sin usar. Ver informe técnico, hallazgo
+        crítico #1.
+        """
+        try:
+            self.file_manager.save_report()
+        except Exception as e:
+            logger.error(f"Error al guardar el informe: {e}")
+            messagebox.showerror("Error", f"No se pudo guardar el informe:\n{str(e)}")
 
     def generate_draft(self):
         if not self.current_guideline:
@@ -256,7 +280,97 @@ class MainWindow(ttk.Frame):
         self.focus_chat()
 
     def validate_document(self):
-        messagebox.showinfo("Validación", "¡Validación completa! (placeholder)")
+        """
+        Ejecuta una validación rápida (sin guardar en BD) del contenido
+        actual del informe contra las reglas del Decreto 170.
+
+        Antes este método mostraba siempre un mensaje fijo de éxito
+        ("¡Validación completa! (placeholder)") sin revisar nada. Ahora usa
+        Decreto170Validator sobre el contenido del panel de chat. Para una
+        validación completa que también considere al estudiante y al
+        equipo evaluador registrados, usa "💾 Guardar", que ejecuta esta
+        misma validación con el contexto completo antes de persistir.
+        """
+        contenido = self.chat_panel.get_chat_content().strip() if self.chat_panel else ""
+        if not contenido:
+            messagebox.showwarning("Sin contenido", "No hay informe generado para validar todavía.")
+            return
+
+        evaluacion_temporal = Evaluacion(
+            estudiante_id=0,
+            contenido=contenido,
+            pauta_aplicada=self.current_guideline,
+            modelo_ia_usado=self.get_selected_model(),
+        )
+        resultado = self.validador.validar(evaluacion_temporal)
+
+        titulo = "Validación Decreto 170"
+        if resultado.es_valido:
+            messagebox.showinfo(titulo, resultado.resumen())
+        else:
+            messagebox.showwarning(titulo, resultado.resumen())
+
+    def open_fudei_copilot(self):
+        """
+        Abre el Modo Copiloto FUDEI: genera, a partir de la última evaluación
+        guardada, un texto pestaña-por-pestaña listo para copiar y pegar en
+        el portal web del FUDEI (no existe API ministerial con la cual
+        integrarse directamente), y permite exportarlo también como JSON
+        para una futura automatización (Selenium/Playwright) o integración.
+        """
+        if not self.ultima_evaluacion or not self.ultimo_estudiante or not self.ultimo_profesional:
+            messagebox.showwarning(
+                "Sin datos guardados",
+                "Primero usa '💾 Guardar' para registrar un informe; el Copiloto FUDEI "
+                "se construye a partir de la última evaluación guardada."
+            )
+            return
+
+        paquete = fudei_copilot.construir_paquete_fudei(
+            estudiante=self.ultimo_estudiante,
+            evaluacion=self.ultima_evaluacion,
+            profesional_responsable=self.ultimo_profesional,
+        )
+        texto = fudei_copilot.generar_texto_portapapeles(paquete)
+
+        ventana = ttk.Toplevel(self.master)
+        ventana.title("Copiloto FUDEI - Vista previa")
+        ventana.geometry("700x600")
+
+        texto_widget = scrolledtext.ScrolledText(ventana, wrap="word")
+        texto_widget.pack(fill=BOTH, expand=True, padx=10, pady=10)
+        texto_widget.insert("1.0", texto)
+        texto_widget.config(state="disabled")
+
+        botones = ttk.Frame(ventana)
+        botones.pack(fill=X, padx=10, pady=(0, 10))
+
+        def _copiar():
+            if fudei_copilot.copiar_al_portapapeles(texto):
+                self.update_status("Texto del FUDEI copiado al portapapeles.")
+                messagebox.showinfo("Copiado", "El texto fue copiado al portapapeles.", parent=ventana)
+            else:
+                messagebox.showerror("Error", "No se pudo copiar al portapapeles.", parent=ventana)
+
+        def _exportar():
+            ruta = filedialog.asksaveasfilename(
+                title="Exportar paquete FUDEI como JSON",
+                defaultextension=".json",
+                initialfile=f"FUDEI_{self.ultimo_estudiante.nombre_completo.replace(' ', '_')}.json",
+                filetypes=[("Archivo JSON", "*.json"), ("Todos los archivos", "*.*")],
+                parent=ventana,
+            )
+            if not ruta:
+                return
+            if fudei_copilot.exportar_json(paquete, ruta):
+                self.update_status(f"Paquete FUDEI exportado a: {ruta}")
+                messagebox.showinfo("Exportado", f"Paquete FUDEI exportado a:\n{ruta}", parent=ventana)
+            else:
+                messagebox.showerror("Error", "No se pudo exportar el paquete FUDEI a JSON.", parent=ventana)
+
+        ttk.Button(botones, text="📋 Copiar al portapapeles", command=_copiar, bootstyle=PRIMARY).pack(side=LEFT, padx=2)
+        ttk.Button(botones, text="💾 Exportar JSON", command=_exportar, bootstyle=SECONDARY).pack(side=LEFT, padx=2)
+        ttk.Button(botones, text="Cerrar", command=ventana.destroy).pack(side=RIGHT, padx=2)
 
     def update_status(self, message):
         self.status_label.config(text=message)
